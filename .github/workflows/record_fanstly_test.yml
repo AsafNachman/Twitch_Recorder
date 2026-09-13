@@ -56,17 +56,24 @@ jobs:
           echo "headers = {'Authorization': account_token, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}" >> config.py
 
           source .venv/bin/activate
-          timeout 1m python3 fansly-recorder.py "$TARGET_USER" || true
+          timeout 30s python3 fansly-recorder.py "$TARGET_USER" || true
 
       - name: Upload to Cloud
         run: |
           cd fansly-recorder
           
-          # This correctly searches all subfolders for the video
-          if [ -n "$(find . -type f -name '*.mp4' -print -quit)" ] || [ -n "$(find . -type f -name '*.ts' -print -quit)" ]; then
+          # Find any .ts files and instantly repackage them to .mp4 without quality loss
+          find . -type f -name '*.ts' | while read filename; do
+            echo "Converting $filename to MP4..."
+            ffmpeg -i "$filename" -c copy "${filename%.ts}.mp4"
+            # Delete the original .ts file so we don't upload a duplicate
+            rm "$filename"
+          done
+          
+          # Search for the final .mp4 files and move them to Google Drive
+          if [ -n "$(find . -type f -name '*.mp4' -print -quit)" ]; then
             echo "Video file found! Moving to Google Drive..."
-            # This uses your exact new nested path, plus the ** wildcards to pull from subfolders
-            rclone move ./ gdrive:TwitchRecordings/FanslyRecordings/ --include "**/*.mp4" --include "**/*.ts" --include "**/*.avi"
+            rclone move ./ gdrive:TwitchRecordings/FanslyRecordings/ --include "**/*.mp4"
           else
             echo "Streamer offline or no file recorded."
           fi
