@@ -1,0 +1,72 @@
+name: Record Fansly Stream Test
+
+on:
+  schedule:
+    - cron: '*/30 * * * *' 
+  workflow_dispatch:
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rclone ffmpeg git
+
+      - name: Configure Rclone
+        env:
+          RCLONE_CONF_CONTENTS: ${{ secrets.RCLONE_CONF }}
+        run: |
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_CONTENTS" > ~/.config/rclone/rclone.conf
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Setup Fansly Recorder
+        run: |
+          git clone https://github.com/agnosto/fansly-recorder.git
+          cd fansly-recorder
+          
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install -r requirements.txt
+
+      - name: Record Stream
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FANSLY_TOKEN: ${{ secrets.FANSLY_TOKEN }}
+          TARGET_USER: ${{ secrets.FANSLY_USERNAME }} 
+        run: |
+          RUN_COUNT=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "Record Fansly Stream Test" --status in_progress --json databaseId --jq 'length')
+          
+          if [ "$RUN_COUNT" -gt 1 ]; then
+            echo "An earlier instance is already recording. Exiting."
+            exit 0
+          fi
+
+          cd fansly-recorder
+          
+          # Safely appends your specific token to the bottom of the config 
+          # without deleting the required webhooks settings.
+          echo "account_token = '$FANSLY_TOKEN'" >> config.py
+          echo "headers = {'Authorization': account_token, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}" >> config.py
+
+          source .venv/bin/activate
+          timeout 1m python3 fansly-recorder.py "$TARGET_USER" || true
+
+      - name: Upload to Cloud
+        run: |
+          cd fansly-recorder
+          
+          # This correctly searches all subfolders for the video
+          if [ -n "$(find . -type f -name '*.mp4' -print -quit)" ] || [ -n "$(find . -type f -name '*.ts' -print -quit)" ]; then
+            echo "Video file found! Moving to Google Drive..."
+            # This uses your exact new nested path, plus the ** wildcards to pull from subfolders
+            rclone move ./ gdrive:TwitchRecordings/FanslyRecordings/ --include "**/*.mp4" --include "**/*.ts" --include "**/*.avi"
+          else
+            echo "Streamer offline or no file recorded."
+          fi
