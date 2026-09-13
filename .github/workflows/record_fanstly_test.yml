@@ -62,18 +62,21 @@ jobs:
         run: |
           cd fansly-recorder
           
-          # Find any .ts files and instantly repackage them to .mp4 without quality loss
+          mkdir -p final_video
+          
           find . -type f -name '*.ts' | while read filename; do
-            echo "Converting $filename to MP4..."
-            ffmpeg -i "$filename" -c copy "${filename%.ts}.mp4"
-            # Delete the original .ts file so we don't upload a duplicate
+            clean_name=$(basename "$filename")
+            echo "Converting $filename to MP4 for web streaming..."
+            
+            # Added -movflags +faststart to make the video playable in Google Drive
+            ffmpeg -i "$filename" -c copy -movflags +faststart "final_video/${clean_name%.ts}.mp4"
+            
             rm "$filename"
           done
           
-          # Search for the final .mp4 files and move them to Google Drive
-          if [ -n "$(find . -type f -name '*.mp4' -print -quit)" ]; then
+          if [ "$(ls -A final_video 2>/dev/null)" ]; then
             echo "Video file found! Moving to Google Drive..."
-            rclone move ./ gdrive:TwitchRecordings/FanslyRecordings/ --include "**/*.mp4"
+            rclone move final_video/ gdrive:TwitchRecordings/FanslyRecordings/
           else
             echo "Streamer offline or no file recorded."
           fi
