@@ -62,11 +62,21 @@ jobs:
         run: |
           cd fansly-recorder
           
-          # This correctly searches all subfolders for the video
-          if [ -n "$(find . -type f -name '*.mp4' -print -quit)" ] || [ -n "$(find . -type f -name '*.ts' -print -quit)" ]; then
+          mkdir -p final_video
+          
+          find . -type f -name '*.ts' | while read filename; do
+            clean_name=$(basename "$filename")
+            echo "Converting $filename to MP4 for web streaming..."
+            
+            # Added -movflags +faststart to make the video playable in Google Drive
+            ffmpeg -i "$filename" -c copy -movflags +faststart "final_video/${clean_name%.ts}.mp4"
+            
+            rm "$filename"
+          done
+          
+          if [ "$(ls -A final_video 2>/dev/null)" ]; then
             echo "Video file found! Moving to Google Drive..."
-            # This uses your exact new nested path, plus the ** wildcards to pull from subfolders
-            rclone move ./ gdrive:TwitchRecordings/FanslyRecordings/ --include "**/*.mp4" --include "**/*.ts" --include "**/*.avi"
+            rclone move final_video/ gdrive:TwitchRecordings/FanslyRecordings/
           else
             echo "Streamer offline or no file recorded."
           fi
