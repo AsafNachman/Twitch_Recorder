@@ -2,8 +2,12 @@ name: Record Fansly Stream
 
 on:
   schedule:
-    - cron: '*/30 * * * *' 
+    - cron: '17,47 * * * *' # Every 30 minutes, 24/7 (offset from Twitch)
   workflow_dispatch:
+
+concurrency:
+  group: record-fansly
+  cancel-in-progress: false
 
 jobs:
   record:
@@ -22,7 +26,7 @@ jobs:
           echo "$RCLONE_CONF_CONTENTS" > ~/.config/rclone/rclone.conf
 
       - name: Set up Python 3.10
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v7
         with:
           python-version: '3.10'
 
@@ -30,53 +34,102 @@ jobs:
         run: |
           git clone https://github.com/agnosto/fansly-recorder.git
           cd fansly-recorder
-          
           python3 -m venv .venv
           source .venv/bin/activate
           pip install -r requirements.txt
 
       - name: Record Stream
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FANSLY_TOKEN: ${{ secrets.FANSLY_TOKEN }}
-          TARGET_USER: ${{ secrets.FANSLY_USERNAME }} 
+          TARGET_USER: ${{ secrets.FANSLY_USERNAME }}
         run: |
-          RUN_COUNT=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "Record Fansly Stream" --status in_progress --json databaseId --jq 'length')
-          
-          if [ "$RUN_COUNT" -gt 1 ]; then
-            echo "An earlier instance is already recording. Exiting."
+          cd fansly-recorder
+
+          # Safely append token and headers (handles quotes inside the token)
+          python3 -c 'import os; tok=os.environ["FANSLY_TOKEN"]; open("config.py","a").write(f"\naccount_token = {tok!r}\nheaders = {{\"Authorization\": account_token, \"User-Agent\": \"Mozilla/5.0 (Windows NT 10.0; Win64; x64)\"}}\n")'
+
+          source .venv/bin/activate
+          python3 -u fansly-recorder.py "$TARGET_USER" &
+          REC_PID=$!
+
+          stop_recorder() {
+            pkill -TERM -P "$REC_PID" 2>/dev/null || true
+            kill -TERM "$REC_PID" 2>/dev/null || true
+            for _ in $(seq 1 10); do
+              kill -0 "$REC_PID" 2>/dev/null || break
+              sleep 1
+            done
+            pkill -KILL -P "$REC_PID" 2>/dev/null || true
+            kill -KILL "$REC_PID" 2>/dev/null || true
+            wait "$REC_PID" 2>/dev/null || true
+          }
+
+          # 1) Single-check window: wait up to 90s for a .ts file to start writing
+          RECORDING_STARTED=false
+          for _ in $(seq 1 9); do
+            sleep 10
+            if ! kill -0 "$REC_PID" 2>/dev/null; then
+              echo "Recorder exited during startup check."
+              break
+            fi
+            if [ "$(find . -type f -name '*.ts' | wc -l)" -gt 0 ]; then
+              RECORDING_STARTED=true
+              echo "Live stream detected! Recording..."
+              break
+            fi
+          done
+
+          if [ "$RECORDING_STARTED" = false ]; then
+            echo "Creator offline on Fansly. Stopping check."
+            stop_recorder
             exit 0
           fi
 
-          cd fansly-recorder
-          
-          # Safely appends your specific token to the bottom of the config 
-          # without deleting the required webhooks settings.
-          echo "account_token = '$FANSLY_TOKEN'" >> config.py
-          echo "headers = {'Authorization': account_token, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}" >> config.py
+          # 2) Stay alive while the recording grows; stop after 3 min idle or 240 min max
+          MAX_SECONDS=$((240 * 60))
+          ELAPSED=0
+          LAST_SIZE=0
+          STALL_SECONDS=0
 
-          source .venv/bin/activate
-          timeout 240m python3 fansly-recorder.py "$TARGET_USER" || true
+          while [ "$ELAPSED" -lt "$MAX_SECONDS" ]; do
+            sleep 30
+            ELAPSED=$((ELAPSED + 30))
+
+            if ! kill -0 "$REC_PID" 2>/dev/null; then
+              echo "Recorder finished on its own."
+              break
+            fi
+
+            SIZE_NOW=$(find . -type f -name '*.ts' -printf '%s\n' | awk '{s+=$1} END {print s+0}')
+            if [ "$SIZE_NOW" -gt "$LAST_SIZE" ]; then
+              LAST_SIZE="$SIZE_NOW"
+              STALL_SECONDS=0
+            else
+              STALL_SECONDS=$((STALL_SECONDS + 30))
+              if [ "$STALL_SECONDS" -ge 180 ]; then
+                echo "Recording stopped growing for 3 minutes (stream likely ended). Wrapping up..."
+                break
+              fi
+            fi
+          done
+
+          stop_recorder
 
       - name: Upload to Cloud
         run: |
           cd fansly-recorder
-          
           mkdir -p final_video
-          
-          find . -type f -name '*.ts' | while read filename; do
+
+          find . -type f -name '*.ts' -print0 | while IFS= read -r -d '' filename; do
             clean_name=$(basename "$filename")
             echo "Converting $filename to MP4 for web streaming..."
-            
-            # Added -movflags +faststart to make the video playable in Google Drive
-            ffmpeg -i "$filename" -c copy -movflags +faststart "final_video/${clean_name%.ts}.mp4"
-            
+            ffmpeg -nostdin -i "$filename" -c copy -movflags +faststart "final_video/${clean_name%.ts}.mp4"
             rm "$filename"
           done
-          
+
           if [ "$(ls -A final_video 2>/dev/null)" ]; then
             echo "Video file found! Moving to Google Drive..."
-            rclone move final_video/ gdrive:TwitchRecordings/FanslyRecordings/
+            rclone move final_video/ gdrive:FanslyRecordings/
           else
             echo "Streamer offline or no file recorded."
           fi
