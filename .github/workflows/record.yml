@@ -43,3 +43,11 @@ jobs:
           else
             echo "Streamer offline or duplicate run cancelled. No file to upload."
           fi
+
+      - name: Backup if Drive upload fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recording-backup
+          path: video_out/
+          retention-days: 3
